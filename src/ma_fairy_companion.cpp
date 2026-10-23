@@ -61,31 +61,6 @@ static constexpr f32 k_twoPi = 2.0f * k_pi;
 static constexpr f32 k_angleToRad = k_pi / 32768.0f; // Converts s16 engine angle to radians
 
 // ---------------------------------------------------------------------------
-// Hide & Seek (fairy tucks into Link now and then, like Navi)
-// ---------------------------------------------------------------------------
-
-static bool s_wantHidden = false; // Desired state (schedule)
-static s32  s_stateTimer = -1;    // Frames until the next state flip (-1 = roll a new one)
-static f32  s_hideBlend = 0.0f;  // 0 = out flying, 1 = fully tucked into Link
-static f32  s_baseScale = 0.0f;  // Normal model scale, captured on first Execute
-
-static constexpr f32 k_tuckHeight = 130.0f; // Height above Link's feet where she tucks in
-static constexpr f32 k_hideRate = 0.035f; // Blend speed when going into Link
-static constexpr f32 k_emergeRate = 0.12f;  // Blend speed when coming out for a target
-
-// Durations in Execute frames (30 frames = 1 second)
-static constexpr s32 k_awakeMin = 450;  // ~15 s visible at least def:600
-static constexpr s32 k_awakeMax = 900; // ~30 s visible at most def:1800
-static constexpr s32 k_hiddenMin = 180;  // ~6 s hidden at least
-static constexpr s32 k_hiddenMax = 300;  // ~10 s hidden at most
-
-static u32 s_rndState = 0x1234ABCD;
-static s32 fairy_randRange(s32 lo, s32 hi) {
-    s_rndState = s_rndState * 1664525u + 1013904223u + maFairyCompanion_c::sExecTick;
-    return lo + static_cast<s32>((s_rndState >> 8) % static_cast<u32>(hi - lo + 1));
-}
-
-// ---------------------------------------------------------------------------
 // Fairy Color Palette
 // ---------------------------------------------------------------------------
 
@@ -121,6 +96,75 @@ static inline void wrapAngle(f32& angle) {
     if (angle > k_twoPi) {
         angle -= k_twoPi;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hide & Seek (the fairy tucks into Link now and then, like Navi)
+// ---------------------------------------------------------------------------
+
+// Tunables
+static constexpr f32 k_tuckHeight = 130.0f; // Height above Link's feet where she tucks in
+static constexpr f32 k_hideRate = 0.035f; // Blend speed when going into Link
+static constexpr f32 k_emergeRate = 0.12f;  // Blend speed when coming out for a target
+
+// Durations in Execute frames (30 frames = 1 second)
+static constexpr s32 k_awakeMin = 450; // ~15 s visible at least
+static constexpr s32 k_awakeMax = 900; // ~30 s visible at most
+static constexpr s32 k_hiddenMin = 180; // ~6 s hidden at least
+static constexpr s32 k_hiddenMax = 300; // ~10 s hidden at most
+
+// State
+static bool s_wantHidden = false; // Desired state (schedule)
+static s32  s_stateTimer = -1;    // Frames until the next state flip (-1 = roll a new one)
+static f32  s_hideBlend = 0.0f;  // 0 = out flying, 1 = fully tucked into Link
+static f32  s_baseScale = 0.0f;  // Normal model scale, captured on first Execute
+
+static u32 s_rndState = 0x1234ABCD;
+
+static s32 fairy_randRange(s32 lo, s32 hi) {
+    s_rndState = s_rndState * 1664525u + 1013904223u + maFairyCompanion_c::sExecTick;
+    return lo + static_cast<s32>((s_rndState >> 8) % static_cast<u32>(hi - lo + 1));
+}
+
+static void resetHideState() {
+    s_wantHidden = false;
+    s_stateTimer = -1;
+    s_hideBlend = 0.0f;
+    s_baseScale = 0.0f;
+}
+
+// Advances the hide & seek schedule. Any lock-on target brings her out at once.
+static void updateHideSchedule(bool hasLockTarget) {
+    if (hasLockTarget) {
+        s_wantHidden = false;
+        s_stateTimer = -1;
+        return;
+    }
+
+    if (s_stateTimer < 0) {
+        s_stateTimer = s_wantHidden ? fairy_randRange(k_hiddenMin, k_hiddenMax)
+            : fairy_randRange(k_awakeMin, k_awakeMax);
+    }
+    if (--s_stateTimer <= 0) {
+        s_wantHidden = !s_wantHidden;
+        s_stateTimer = -1;
+    }
+}
+
+// Moves the hide blend toward its goal and returns the model scale to apply.
+static f32 updateHideBlend(bool hasLockTarget) {
+    const f32 goal = s_wantHidden ? 1.0f : 0.0f;
+    const f32 rate = hasLockTarget ? k_emergeRate : k_hideRate;
+
+    if (s_hideBlend < goal) {
+        s_hideBlend = (s_hideBlend + rate > goal) ? goal : (s_hideBlend + rate);
+    }
+    else if (s_hideBlend > goal) {
+        s_hideBlend = (s_hideBlend - rate < goal) ? goal : (s_hideBlend - rate);
+    }
+
+    const f32 s = s_baseScale * (1.0f - s_hideBlend);
+    return (s < 0.001f) ? 0.001f : s;
 }
 
 // ---------------------------------------------------------------------------
@@ -202,12 +246,7 @@ int maFairyCompanion_c::createHeapCallBack(fopAc_ac_c* i_this) {
 int maFairyCompanion_c::Delete() {
     releaseFrozen();
     sAbilityReady = false;
-
-    // Reset hide & seek state for the next respawn
-    s_wantHidden = false;
-    s_stateTimer = -1;
-    s_hideBlend = 0.0f;
-    s_baseScale = 0.0f;
+    resetHideState();
 
     if (heap != NULL && mpModelMorf != NULL) {
         mpModelMorf->stopZelAnime();
@@ -244,58 +283,40 @@ int maFairyCompanion_c::Execute() {
     daPy_py_c* player = daPy_getPlayerActorClass();
     daAlink_c* alink = daAlink_getAlinkActorClass();
 
-    // Check attention lock-on target
+    // Lock-on state
     dAttention_c* attention = dComIfGp_getAttention();
-    fopAc_ac_c* lockTarget = (attention != NULL && attention->Lockon())
+    const bool hasLockTarget =
+        (attention != NULL && attention->LockonTruth());
+
+    fopAc_ac_c* lockTarget = hasLockTarget
         ? attention->LockonTarget(0) : NULL;
 
-    const bool lockedOnEnemy = (lockTarget != NULL)
+    const bool lockedOnEnemy = lockTarget != NULL
         && (fopAcM_GetGroup(lockTarget) == fopAc_ENEMY_e);
+
+    /*dAttention_c* attention = dComIfGp_getAttention();
+    fopAc_ac_c* lockTarget = (attention != NULL && attention->Lockon())
+        ? attention->LockonTarget(0) : NULL;
+    const bool hasLockTarget = (lockTarget != NULL);
+    const bool lockedOnEnemy = hasLockTarget
+        && (fopAcM_GetGroup(lockTarget) == fopAc_ENEMY_e);*/
 
     sAbilityReady = lockedOnEnemy;
 
-    // Hide & seek schedule: any lock-on target brings her out immediately
+    // --- Hide & seek ---------------------------------------------------
     const bool prevWantHidden = s_wantHidden;
-    if (lockTarget != NULL) {
-        s_wantHidden = false;
-        s_stateTimer = -1;
-    }
-    else {
-        if (s_stateTimer < 0) {
-            s_stateTimer = s_wantHidden ? fairy_randRange(k_hiddenMin, k_hiddenMax)
-                : fairy_randRange(k_awakeMin, k_awakeMax);
-        }
-        if (--s_stateTimer <= 0) {
-            s_wantHidden = !s_wantHidden;
-            s_stateTimer = -1;
-        }
+    updateHideSchedule(hasLockTarget);
+    if (s_wantHidden != prevWantHidden) {
+        maFairySfx_play(s_wantHidden); // Implemented in mod.cpp
     }
 
-    if (s_wantHidden != prevWantHidden) {       // <-- NUEVO
-        maFairySfx_play(s_wantHidden);
-    }
+    const f32 hideScale = updateHideBlend(hasLockTarget);
+    scale.x = hideScale;
+    scale.y = hideScale;
+    scale.z = hideScale;
 
-    // Move the blend toward its goal and shrink the model accordingly
-    {
-        const f32 goal = s_wantHidden ? 1.0f : 0.0f;
-        const f32 rate = (lockTarget != NULL) ? k_emergeRate : k_hideRate;
-        if (s_hideBlend < goal) {
-            s_hideBlend = (s_hideBlend + rate > goal) ? goal : (s_hideBlend + rate);
-        }
-        else if (s_hideBlend > goal) {
-            s_hideBlend = (s_hideBlend - rate < goal) ? goal : (s_hideBlend - rate);
-        }
-
-        f32 s = s_baseScale * (1.0f - s_hideBlend);
-        if (s < 0.001f) {
-            s = 0.001f;
-        }
-        scale.x = s;
-        scale.y = s;
-        scale.z = s;
-    }
-
-    if (lockTarget != NULL) {
+    // --- Movement ------------------------------------------------------
+    if (hasLockTarget) {
         // Orbit around the locked target
         mOrbitAngle += 0.06f;
         wrapAngle(mOrbitAngle);
@@ -360,7 +381,8 @@ int maFairyCompanion_c::Execute() {
         shape_angle.y = fopAcM_searchPlayerAngleY(this);
     }
 
-    // Update active freeze/slow state on targeted enemy
+    // --- Abilities -----------------------------------------------------
+    // Update active freeze/slow state on the affected enemy
     if (mFrozenId != k_noActorId) {
         fopAc_ac_c* affected = fopAcM_SearchByID(mFrozenId);
         if (affected == NULL || --mFrozenTimer <= 0) {
@@ -381,7 +403,7 @@ int maFairyCompanion_c::Execute() {
         }
     }
 
-    // Fairy ability trigger on button press
+    // Ability trigger on button press
     bool actionPressed = false;
     switch (sActionButton) {
     case FAIRY_BUTTON_RIGHT:
@@ -395,8 +417,8 @@ int maFairyCompanion_c::Execute() {
 
     if (lockedOnEnemy && actionPressed) {
         switch (mColorId) {
-        case FAIRY_COLOR_BLUE:      // Navi: Slow enemy for 8s
-        case FAIRY_COLOR_ORANGE: {  // Tatl: Freeze enemy for 5s
+        case FAIRY_COLOR_BLUE:      // Navi: slow the enemy for 8 s
+        case FAIRY_COLOR_ORANGE: {  // Tatl: freeze the enemy for 5 s
             if (mFrozenId == k_noActorId) {
                 mAffectSlow = (mColorId == FAIRY_COLOR_BLUE);
                 mFrozenId = fopAcM_GetID(lockTarget);
@@ -405,7 +427,7 @@ int maFairyCompanion_c::Execute() {
             }
             break;
         }
-        case FAIRY_COLOR_PURPLE: {  // Tael: Bomb explosion
+        case FAIRY_COLOR_PURPLE: {  // Tael: bomb explosion
             cXyz bombPos = lockTarget->current.pos;
             dBomb_c::createNormalBombExplode(&bombPos);
             break;
@@ -415,19 +437,35 @@ int maFairyCompanion_c::Execute() {
         }
     }
 
+    // --- Lighting & particles -----------------------------------------
     // Refresh ambient lighting
     tevStr.room_no = fopAcM_GetRoomNo(this);
     dKy_setLight_nowroom_actor(&tevStr);
 
+    // Keep tint available for the rest of Execute()
     const FairyTint_s& tint = getFairyTint(mColorId);
 
-    // Omnidirectional dynamic fairy light (off while she is tucked into Link)
+    // Automatic dynamic fairy light
     if (sLightEnabled && s_hideBlend < 0.5f) {
         GXColor lightCol = { tint.bodyR, tint.bodyG, tint.bodyB, 0xFF };
-        dKy_WolfEyeLight_set(&current.pos, 0.0f, 0.0f, 50.0f, &lightCol, 1.0f, 0, 3);
+
+        if (dKy_Indoor_check()) {
+            // Indoors: full intensity
+            dKy_WolfEyeLight_set(
+                &current.pos, 0.0f, 0.0f, 50.0f,
+                &lightCol, 1.0f, 0, 3
+            );
+        }
+        else if (dKy_daynight_check()) {
+            // Outdoors at night: reduced intensity
+            dKy_WolfEyeLight_set(
+                &current.pos, 0.0f, 0.0f, 50.0f,
+                &lightCol, 0.5f, 0, 3
+            );
+        }
     }
 
-    // Particle Trail & Sparkles (stop once she is mostly hidden)
+    // Trail & sparkles (they stop once she is mostly hidden)
     const GXColor prmColor = { tint.prmR, tint.prmG, tint.prmB, 0xFF };
     const GXColor envColor = { tint.envR, tint.envG, tint.envB, 0xFF };
 
@@ -445,18 +483,25 @@ int maFairyCompanion_c::Execute() {
             NULL, 0xFF, NULL, -1, &prmColor, &envColor, NULL);
     }
 
-    // Body aura glow (0x730)
+    // Body aura glow (0x730) with a slow breathing pulse
     if (s_hideBlend < 0.5f && ++mAuraTimer >= k_auraInterval) {
         mAuraTimer = 0;
         const GXColor auraCol = { tint.auraR, tint.auraG, tint.auraB, 0xFF };
-        const u8 auraAlpha = lockedOnEnemy ? 255 : tint.auraAlpha;
+
+        // The pulse reuses mBobPhase, which keeps advancing while she follows Link.
+        // (mOrbitAngle only advances during lock-on, exactly when the pulse is not used.)
+        const f32 pulse = 0.75f + 0.25f * std::sin(mBobPhase * 2.0f);
+        const u8  pulsedAlpha = static_cast<u8>(tint.auraAlpha * pulse);
+
+        // Full intensity while locked on an enemy: the "ability available" cue
+        const u8 auraAlpha = lockedOnEnemy ? 255 : pulsedAlpha;
 
         mAuraId = dComIfGp_particle_set(
             mAuraId, 0x730, &current.pos, &tevStr, &shape_angle,
             NULL, auraAlpha, NULL, -1, &auraCol, &auraCol, NULL);
     }
 
-    // Advance wing animation
+    // --- Animation & matrices -----------------------------------------
     mpModelMorf->play(0, dComIfGp_getReverb(fopAcM_GetRoomNo(this)));
 
     eyePos = attention_info.position = current.pos;
@@ -485,7 +530,9 @@ void maFairyCompanion_c::applyFairyTint(J3DModel* i_model) {
 
     for (u16 i = 0; i < matNum; i++) {
         J3DMaterial* mat = modelData->getMaterialNodePointer(i);
-        if (mat == NULL) continue;
+        if (mat == NULL) {
+            continue;
+        }
 
         J3DGXColorS10* c = mat->getTevColor(k_fairyTintReg);
         if (c != NULL) {
@@ -562,6 +609,18 @@ const ActorProfileDesc maFairyCompanion_c::sProfile = {
 
 DEFINE_HOOK(&dMeter2Draw_c::draw, FairyMeter2DrawHook);
 
+// Icon placement (tweak to taste)
+static constexpr f32 k_iconScale = 0.60f;                // Texture is 64x32
+static constexpr f32 k_iconW = 64.0f * k_iconScale;
+static constexpr f32 k_iconH = 32.0f * k_iconScale;
+static constexpr f32 k_iconLeftShift = 4.0f;                 // Lkey: icon left edge, from the pad's left edge
+static constexpr f32 k_iconRightShift = 64.0f;                // Rkey: icon left edge = pad right edge - this
+static constexpr f32 k_hudOffsetY = 0.0f;                 // Vertical offset from the pad center (+ = down)
+static constexpr f32 k_hudRadius = 9.0f;                 // Fallback disc radius
+
+// Execute() stops running while the game is paused, so its tick counter stops advancing.
+static constexpr int k_pauseStaleFrames = 8; // Higher = takes longer to hide the icon on pause
+
 // Icon files per [fairy color][button]. Color order = FairyColor_e (Navi, Tatl, Tael)
 static constexpr int k_iconColors = 3;
 static constexpr int k_iconButtons = 2;
@@ -582,6 +641,9 @@ static bool        s_iconTried[k_iconColors][k_iconButtons] = {};
 
 static JGeometry::TBox2<f32> s_cachedJujiBounds(0.0f, 0.0f, 0.0f, 0.0f);
 static bool                  s_hasCachedBounds = false;
+
+static u32 s_lastExecTick = 0;
+static int s_staleFrames = 0;
 
 // Returns the icon for that fairy/button, or nullptr if the file is missing
 static J2DPicture* get_icon_slot(int c, int b) {
@@ -630,9 +692,23 @@ void maFairyHud_shutdown() {
         }
     }
     s_hasCachedBounds = false;
+    s_lastExecTick = 0;
+    s_staleFrames = 0;
 }
 
-// Precomputed 24-segment unit circle (cos, sin) for fallback disc rendering
+// Updates and returns the pause state (called once per HUD draw)
+static bool isGamePaused() {
+    if (maFairyCompanion_c::sExecTick != s_lastExecTick) {
+        s_lastExecTick = maFairyCompanion_c::sExecTick;
+        s_staleFrames = 0;
+    }
+    else if (s_staleFrames < 1000) {
+        s_staleFrames++;
+    }
+    return s_staleFrames > k_pauseStaleFrames;
+}
+
+// Fallback when the icon file is missing: 24-segment disc (precomputed cos, sin)
 static void fairy_draw_disc(f32 cx, f32 cy, f32 r, JUtility::TColor c) {
     constexpr int k_segments = 24;
     static const struct { f32 cos; f32 sin; } k_unitCircle[k_segments + 1] = {
@@ -676,11 +752,6 @@ static void fairy_draw_disc(f32 cx, f32 cy, f32 r, JUtility::TColor c) {
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_CLR_RGBA, GX_RGBA4, 0);
 }
 
-// ---- Icon placement (adjust these to taste) ----
-static constexpr f32 k_hudOffsetX = 0.0f; //0.0f;
-static constexpr f32 k_hudOffsetY = 0.0f; // 25.0f = centered on juji, 0.0f = top of juji
-static constexpr f32 k_hudRadius = 9.0f;
-
 static void on_meter2_draw_fairy_post(ModContext*, void* args, void*, void*) {
     if (args == nullptr) {
         return;
@@ -694,6 +765,8 @@ static void on_meter2_draw_fairy_post(ModContext*, void* args, void*, void*) {
     J2DScreen* screen = draw->getMainScreenPtr();
     J2DPane* juji = screen->search(MULTI_CHAR('juji_n'));
 
+    // Cache the D-Pad bounds whenever available. The game fades the D-Pad out while an
+    // enemy is targeted, so we deliberately do not check its visibility or alpha.
     if (juji != nullptr) {
         const JGeometry::TBox2<f32>& b = juji->getGlbBounds();
         if (b.getWidth() > 0.0f && b.getHeight() > 0.0f) {
@@ -702,25 +775,11 @@ static void on_meter2_draw_fairy_post(ModContext*, void* args, void*, void*) {
         }
     }
 
-    static u32 s_lastTick = 0;
-    static int s_staleCount = 0;
-    constexpr int k_pauseStaleFrames = 8;   // más alto = tarda más en ocultarse
-    if (maFairyCompanion_c::sExecTick != s_lastTick) {
-        s_lastTick = maFairyCompanion_c::sExecTick;
-        s_staleCount = 0;
-    }
-    else if (s_staleCount < 1000) {
-        s_staleCount++;
-    }
-    const bool paused = (s_staleCount > k_pauseStaleFrames);
-
+    // Only draw while locked on an enemy, not paused, and with valid bounds
+    const bool paused = isGamePaused();
     if (paused || !maFairyCompanion_c::sAbilityReady || !s_hasCachedBounds) {
         return;
     }
-
-    //if (!maFairyCompanion_c::sAbilityReady || !s_hasCachedBounds) {
-    //    return;
-    //}
 
     J2DGrafContext* ctx = dComIfGp_getCurrentGrafPort();
     if (ctx != nullptr) {
@@ -732,24 +791,18 @@ static void on_meter2_draw_fairy_post(ModContext*, void* args, void*, void*) {
         : s_cachedJujiBounds;
 
     const bool isRight = (maFairyCompanion_c::sActionButton == FAIRY_BUTTON_RIGHT);
-    const f32  baseX = isRight ? (bounds.i.x + bounds.getWidth() + 6.0f) : (bounds.i.x - 6.0f);
-    const f32  cx = baseX + (isRight ? k_hudOffsetX : -k_hudOffsetX);
-    const f32  cy = bounds.i.y + bounds.getHeight() * 0.5f + k_hudOffsetY;
-
-    const FairyTint_s& tint = getFairyTint(maFairyCompanion_c::sSelectedColor);
+    const f32  iconX = isRight ? (bounds.i.x + bounds.getWidth() - k_iconRightShift)
+        : (bounds.i.x + k_iconLeftShift);
+    const f32  centerY = bounds.i.y + bounds.getHeight() * 0.5f + k_hudOffsetY;
 
     J2DPicture* pic = get_fairy_icon(maFairyCompanion_c::sSelectedColor, isRight);
     if (pic != nullptr) {
-        constexpr f32 k_iconScale = 0.60f;          // <-- 0.75 = 75%, 1.5 = 150%
-        constexpr f32 w = 64.0f * k_iconScale;
-        constexpr f32 h = 32.0f * k_iconScale;
         pic->setAlpha(255);
-        const f32 iconX = isRight ? (bounds.i.x + bounds.getWidth() - 64.0f)   // Rkey: empieza a la derecha de la cruceta //const f32 iconX = isRight ? (bounds.i.x + bounds.getWidth() - 64.0f)
-            : (bounds.i.x - 6.0f + 10.0f);              // Lkey: termina a la izquierda de la cruceta //: (bounds.i.x - 6.0f  + 10.0f);
-        pic->draw(iconX, cy - h * 0.5f, w, h, false, false, false);
+        pic->draw(iconX, centerY - k_iconH * 0.5f, k_iconW, k_iconH, false, false, false);
     }
     else {
-        fairy_draw_disc(cx, cy, k_hudRadius,
+        const FairyTint_s& tint = getFairyTint(maFairyCompanion_c::sSelectedColor);
+        fairy_draw_disc(iconX + k_iconW * 0.5f, centerY, k_hudRadius,
             JUtility::TColor(tint.bodyR, tint.bodyG, tint.bodyB, 255));
     }
 }
@@ -757,4 +810,3 @@ static void on_meter2_draw_fairy_post(ModContext*, void* args, void*, void*) {
 void maFairyHud_init() {
     mods::hook::add_post<FairyMeter2DrawHook>(on_meter2_draw_fairy_post);
 }
-

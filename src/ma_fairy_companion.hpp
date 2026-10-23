@@ -9,26 +9,27 @@
 class mDoExt_McaMorfSO;
 class J3DModel;
 
-// HUD Hooks / Control
+// HUD hooks / control (implemented in ma_fairy_companion.cpp)
 void maFairyHud_init();
 void maFairyHud_shutdown();
 
-// Sonidos de entrar/salir (implementado en mod.cpp)
-void maFairySfx_play(bool hiding);   // true = se guarda en Link, false = sale
+// Enter/exit sound for the hide & seek behavior (implemented in mod.cpp).
+// true = the fairy tucks into Link, false = she comes out.
+void maFairySfx_play(bool hiding);
 
 #define MFAIRYC_NAME "mFairyC"
 
 // Color identifier (indices into fairy tint table)
 enum FairyColor_e {
-    FAIRY_COLOR_BLUE   = 0,  // Navi
+    FAIRY_COLOR_BLUE = 0,  // Navi
     FAIRY_COLOR_ORANGE = 1,  // Tatl
     FAIRY_COLOR_PURPLE = 2,  // Tael
-    FAIRY_COLOR_GREEN  = 3,  // Extra
+    FAIRY_COLOR_GREEN = 3,  // Extra
 };
 
 // Ability trigger button (D-Pad Left or Right to avoid conflict with native actions)
 enum FairyButton_e {
-    FAIRY_BUTTON_LEFT  = 0,
+    FAIRY_BUTTON_LEFT = 0,
     FAIRY_BUTTON_RIGHT = 1,
 };
 
@@ -39,9 +40,9 @@ public:
     Z2Creature        mSound;
 
     // --- Flight & Follow Dynamics ---
-    f32 mOrbitAngle;    // Target orbit angle / base phase for pulse
+    f32 mOrbitAngle;    // Orbit angle around the lock-on target (advances only while locked on)
     f32 mSwayPhase;     // Lateral sway phase behind Link
-    f32 mBobPhase;      // Vertical bob phase
+    f32 mBobPhase;      // Vertical bob phase (also drives the aura pulse)
 
     // --- Particle Systems ---
     u32 mParticleId;    // Soft trail emitter ID (0x72F)
@@ -93,7 +94,6 @@ public:
     static const ActorProfileDesc sProfile;
 
     // --- HUD Status ---
-    static bool sAbilityReady;
-    static u32  sExecTick;   // sube en cada Execute (detecta pausa)
-
+    static bool sAbilityReady; // True while locked on an enemy
+    static u32  sExecTick;     // Increments every Execute(); the HUD uses it to detect pause
 };
